@@ -6,7 +6,7 @@ Requisitos: servidor ACE-Step en http://127.0.0.1:8001 (variable ACESTEP_URL) y 
 import os as _os
 _os.environ["PATH"] = _os.pathsep.join([x for x in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/homebrew/sbin"] if x not in _os.environ.get("PATH", "")] + [_os.environ.get("PATH", "")])
 
-import json, os, sys, time, shutil, hashlib, subprocess, urllib.request as u
+import json, os, sys, time, shutil, hashlib, subprocess, threading, urllib.request as u
 B = os.environ.get("ACESTEP_URL", "http://127.0.0.1:8001")
 SALIDA = os.environ.get("MUSICA_DIR", "/Volumes/T5 EVO/IslandCrewAI/musica")
 def post(ruta, cuerpo): return json.load(u.urlopen(u.Request(B + ruta, json.dumps(cuerpo).encode(), {"Content-Type": "application/json"}), timeout=60))
@@ -51,6 +51,16 @@ def libre_gb(ruta="/"): return shutil.disk_usage(ruta).free / 1e9
 MIN_SALIDA_GB = float(os.environ.get("MIN_SALIDA_GB", "4"))   # espacio mínimo en el disco donde se guarda la música (el T5 EVO)
 MIN_INTERNO_GB = float(os.environ.get("MIN_INTERNO_GB", "1"))  # el disco interno solo debe tener un mínimo para no bloquear el Mac
 ULTIMA_RUTA = ""
+MAX_GEN_S = float(os.environ.get("CB_MAX_GEN_S", "1800"))  # tiempo máximo esperando UNA canción (30 min): pasado eso se da por colgada en vez de esperar para siempre
+class MotorColgado(SystemExit):
+    """El motor de música no responde, se cayó o se pasó de tiempo. Es un fallo que se arregla reiniciando el motor y repitiendo."""
+class Cancelado(SystemExit):
+    """El usuario paró el trabajo desde el botón «Cancelar trabajos atascados»."""
+CANCELAR = threading.Event()
+def estadisticas_motor():
+    """Trabajos que el motor tiene ahora ({'queued':n,'running':n,…}) o None si no responde. Sirve para detectar tareas huérfanas."""
+    try: return json.load(u.urlopen(B + "/v1/stats", timeout=8))["data"]["jobs"]
+    except Exception: return None
 MAX_JINGLE_S = 15.0
 def silencio_s(ruta, thr=-42):
     """Segundos de silencio real (> 0.25 s seguidos) que tiene el audio. Sirve para medir antes y después de afinar."""
@@ -280,14 +290,22 @@ def generar(p, n):
     meta = p.pop("meta", {}); os.makedirs(SALIDA, exist_ok=True)
     if libre_gb(SALIDA) < MIN_SALIDA_GB: sys.exit(f"El disco de salida ({SALIDA}) tiene menos de {MIN_SALIDA_GB:g} GB libres.")
     if libre_gb() < MIN_INTERNO_GB: sys.exit(f"Disco interno con menos de {MIN_INTERNO_GB:g} GB libres: libera espacio para no bloquear el Mac.")
-    tid = post("/release_task", p)["data"]["task_id"]; print(f"[{n}] enviada {tid}", flush=True); t_ini = time.time(); progreso(tid, meta, "generando", 5, "Enviada a ACE-Step")
+    if CANCELAR.is_set(): raise Cancelado("Cancelado: lo paraste desde Sistema.")
+    tid = post("/release_task", p)["data"]["task_id"]; print(f"[{n}] enviada {tid}", flush=True); t_ini = time.time(); progreso(tid, meta, "generando", 5, "Enviada a ACE-Step"); caidas = 0
     while True:
-        time.sleep(10); progreso(tid, meta, "generando", int(min(90, 5 + 85 * (1 - 2.718281828 ** (-(time.time() - t_ini) / 240)))), "Generando (porcentaje estimado por tiempo)")
+        time.sleep(10)
+        if CANCELAR.is_set(): progreso(tid, meta, "fallo", 0, "Cancelado"); raise Cancelado("Cancelado: lo paraste desde Sistema.")
+        if time.time() - t_ini > MAX_GEN_S: progreso(tid, meta, "fallo", 0, "El motor tardó demasiado"); raise MotorColgado(f"El motor lleva más de {int(MAX_GEN_S // 60)} minutos sin terminar la canción: se da por colgado.")
+        progreso(tid, meta, "generando", int(min(90, 5 + 85 * (1 - 2.718281828 ** (-(time.time() - t_ini) / 240)))), "Generando (porcentaje estimado por tiempo)")
         if libre_gb() < MIN_INTERNO_GB * 0.6: sys.exit(f"Paro para que el Mac no se bloquee: le quedan {libre_gb():.1f} GB libres. Mientras compone, el Mac usa el disco interno como memoria de apoyo y se ha llenado. Libera espacio en el disco interno y cierra Safari o Chrome mientras creas.")
-        d = post("/query_result", {"task_id_list": [tid]})["data"][0]
+        try: d = post("/query_result", {"task_id_list": [tid]})["data"][0]; caidas = 0
+        except Exception as ex:   # el motor no contesta: tres fallos seguidos (≈30 s o más) = se cayó o se quedó sin memoria
+            caidas += 1; print(f"(el motor no contesta {caidas}/3: {str(ex)[:80]})", flush=True)
+            if caidas >= 3: progreso(tid, meta, "fallo", 0, "El motor dejó de responder"); raise MotorColgado("El motor de música dejó de responder (se cayó o se quedó sin memoria).")
+            continue
         if d.get("status") == 1: break
         if d.get("status") == 2: print("FALLO", d); progreso(tid, meta, "fallo", 0, "ACE-Step devolvió un error"); return False
-    f = json.loads(d["result"])[0]["file"]; datos = u.urlopen(B + f).read()
+    f = json.loads(d["result"])[0]["file"]; datos = u.urlopen(B + f, timeout=300).read()
     nombre = f"{time.strftime('%Y%m%d-%H%M%S')}_{meta.get('estilo','x')}_{meta.get('formato','x')}_{meta.get('idioma','es')}.wav"
     ruta = os.path.join(SALIDA, nombre); open(ruta, "wb").write(datos); ULTIMA_RUTA = ruta
     guardar_letra(meta.get("titulo") or nombre[:-4], p.get("lyrics"))
